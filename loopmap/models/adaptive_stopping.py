@@ -70,6 +70,21 @@ def validated_decode_steps(
     return decoded
 
 
+def pass_may_be_decoded(
+    config: AdaptiveStoppingConfig, step: int, decode_steps: Sequence[int]
+) -> bool:
+    """Whether pass ``step`` may be decoded: a requested pass, ``max_steps``,
+    or a pass at which the rule can fire. A signal compares two passes, so the
+    rule fires at the earliest after ``patience`` transitions (pass
+    ``patience + 1``); ``cutoff=0`` never fires (the signal is non-negative).
+    Callers may skip keeping the dense head's inputs of every other pass."""
+    return (
+        step == config.max_steps
+        or step in decode_steps
+        or (config.cutoff > 0 and step > config.patience)
+    )
+
+
 @dataclass(frozen=True)
 class AdaptiveStoppingConfig:
     """The latent-token RMSE rule: stop at the first pass whose signal is below

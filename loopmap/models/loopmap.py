@@ -40,6 +40,7 @@ from torch import nn
 from .adaptive_stopping import (
     AdaptiveStopping,
     AdaptiveStoppingConfig,
+    pass_may_be_decoded,
     validated_decode_steps,
 )
 from .heads import CameraHead, DenseHead
@@ -338,6 +339,7 @@ class LoopMap(nn.Module):
         images: torch.Tensor,
         stopping: AdaptiveStoppingConfig | None = None,
         decode_steps: Sequence[int] = (),
+        replay_inputs: LatentReplayInputs | None = None,
     ) -> LoopMapOutput:
         """Run the refinement loop on ``images`` ``(B, F, 3, H, W)`` until each
         sample's stopping rule fires.
@@ -352,6 +354,14 @@ class LoopMap(nn.Module):
         in ``decode_steps``. The loop exits once every sample has stopped and
         every requested pass is decoded. ``cutoff=0`` never fires (the signal is
         non-negative): exactly ``max_steps`` passes.
+
+        ``replay_inputs`` (``initialize_latent_state(images)``) skips the image
+        encoder, e.g. to rerun the loop on the same images with another
+        stopping rule; it is only read, never modified.
+
+        Under memory-efficient inference, a pass that can be neither decoded
+        nor selected (before the rule can fire, or with ``cutoff=0`` before
+        ``max_steps``) keeps none of the dense head's cached layers.
 
         One device-to-host synchronization per pass reads the rule's decision
         (intended: it decides whether to decode and when to exit).
@@ -372,7 +382,8 @@ class LoopMap(nn.Module):
         max_steps = stopping.max_steps
         decode = validated_decode_steps(decode_steps, max_steps)
 
-        replay_inputs = self.initialize_latent_state(images)
+        if replay_inputs is None:
+            replay_inputs = self.initialize_latent_state(images)
         latent_state = None
         adaptive_stopping = AdaptiveStopping(
             stopping, images.shape[0], images.device
@@ -381,8 +392,13 @@ class LoopMap(nn.Module):
 
         step = 0
         for step in range(1, max_steps + 1):
+            retained_outputs: RetainedOutputs = (
+                "dense"
+                if pass_may_be_decoded(stopping, step, decode)
+                else "none"
+            )
             outputs, patch_token_start, latent_state = self.refine_latent_once(
-                images, replay_inputs, latent_state
+                images, replay_inputs, latent_state, retained_outputs
             )
 
             is_endpoint = adaptive_stopping.update(

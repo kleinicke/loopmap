@@ -36,6 +36,9 @@ Summary of tests in this file:
 - test_special_tokens_give_the_first_view_its_own_variant: LoopMap owns the
   camera and register tokens; view 0 of every sequence takes their first
   variant, the other views the second.
+- test_forward_reuses_replay_inputs: forward with the replay inputs of
+  ``initialize_latent_state`` skips the image encoder, leaves the inputs
+  unchanged and returns the same result as without them.
 - test_fresh_model_has_bias_masks_and_finite_outputs: a freshly constructed
   LoopMap sets every QKV bias mask (aggregator zero in the image encoder and the
   aggregator, camera head 1/0/1 over q/k/v) and every layer-scale gamma, and its
@@ -471,3 +474,28 @@ def test_image_sizes_must_be_patch_multiples() -> None:
     with torch.no_grad():
         output = model(torch.rand(1, 2, 3, 32, 48), _fixed(1))
     assert output.depth.shape == (1, 2, 32, 48)
+
+
+def test_forward_reuses_replay_inputs(tiny_model: nn.Module) -> None:
+    images = torch.rand(
+        1, 3, 3, 32, 48, generator=torch.Generator().manual_seed(0)
+    )
+    stopping = AdaptiveStoppingConfig(cutoff=0.0, max_steps=2)
+    with torch.no_grad():
+        expected = tiny_model(images, stopping, decode_steps=[1])
+        replay_inputs = tiny_model.initialize_latent_state(images)
+        original_tokens = replay_inputs.original_tokens.clone()
+
+        def no_encoding(images):
+            raise AssertionError("forward encoded the images again")
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(tiny_model, "initialize_latent_state", no_encoding)
+            actual = tiny_model(
+                images, stopping, decode_steps=[1], replay_inputs=replay_inputs
+            )
+
+    assert torch.equal(replay_inputs.original_tokens, original_tokens)
+    torch.testing.assert_close(actual.depth, expected.depth)
+    torch.testing.assert_close(actual.pose_enc, expected.pose_enc)
+    torch.testing.assert_close(actual.decoded[1][1], expected.decoded[1][1])

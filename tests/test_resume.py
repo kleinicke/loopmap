@@ -11,7 +11,9 @@ Summary of tests in this file:
   `LoopState` gives bitwise the same passes, signals and K_stop as one loop
   (rule never firing; rule firing inside the continuation); continuing past
   K_stop keeps it and decodes the new last pass; a resumed loop refuses a
-  smaller bound and a different stopping rule.
+  smaller bound and a different stopping rule; the same under the
+  memory-efficient schedule, which keeps the dense head's inputs only for
+  passes that may be decoded.
 - test_return_state_matches_the_plain_loop: `loop(return_state=True)` (the
   resumable schedule) gives the plain `LoopMap.forward` loop's passes.
 - test_resumed_keyframe_slam_equals_one_run: a keyframe SLAM run continued from
@@ -29,6 +31,7 @@ import pytest
 import torch
 
 from loopmap.inference import LoopMapper
+from loopmap.models.memory_efficient_inference import MemoryEfficientInference
 from tests.conftest import make_tiny_model
 
 NEVER = {"criterion": "latent_token_rmse", "cutoff": 0.0, "patience": 1}
@@ -40,9 +43,14 @@ def _images(seed: int = 3) -> torch.Tensor:
     )
 
 
-def test_resumed_loop_equals_an_uninterrupted_loop() -> None:
+@pytest.mark.parametrize("memory_efficient", [False, True])
+def test_resumed_loop_equals_an_uninterrupted_loop(
+    memory_efficient: bool,
+) -> None:
     images = _images()
     mapper = LoopMapper(make_tiny_model(), device="cpu")
+    if memory_efficient:
+        mapper.model.memory_efficient_inference = MemoryEfficientInference()
     straight = mapper.loop(
         images, max_steps=6, decode_steps=[3, 6], adaptive_stopping=NEVER
     )

@@ -14,6 +14,13 @@
 #   the final layer's camera and register tokens, `none` keeps nothing; the next
 #   latent state equals the plain one in every case, and the camera head decodes
 #   the camera-only outputs as the plain ones.
+# - test_single_chunk_global_block_runs_the_block_once: a global-attention
+#   block whose sequence fits one chunk runs the block's own forward (one QKV
+#   projection) and matches the block and the multi-chunk schedule.
+# - test_forward_retains_dense_layers_only_for_selectable_passes: forward asks
+#   the memory-efficient step for the dense head's cached layers only at a pass
+#   it may decode (a requested pass, max_steps, or once the rule can fire), and
+#   an adaptive stop still matches the plain forward.
 # - test_invalid_options_are_refused: unknown keys, chunks below
 #   MIN_CHUNK_TOKENS (or not integers) and a negative offload threshold fail;
 #   autograd is refused at run time.
@@ -41,6 +48,7 @@ from loopmap.models.memory_efficient_inference import (
     aggregate_tokens_memory_efficient,
     encode_images_memory_efficient,
     refine_latent_memory_efficient,
+    run_global_block_chunked,
 )
 
 # Tokens per frame of the small model on 64 x 96 images: 17 camera/register
@@ -223,6 +231,71 @@ def test_retained_outputs_select_the_cached_layers() -> None:
                     expected_pose,
                     bitwise=False,
                 )
+
+
+def test_single_chunk_global_block_runs_the_block_once() -> None:
+    loopmap = _small_loopmap()
+    block = next(
+        block
+        for block, kind in zip(
+            loopmap.aggregator.inter_frame_blocks,
+            loopmap.aggregator.inter_frame_attention_types,
+            strict=True,
+        )
+        if kind == "global"
+    )
+    generator = torch.Generator().manual_seed(0)
+    tokens = torch.randn(2, 3 * _TOKENS_PER_FRAME, 64, generator=generator)
+    qkv_calls = []
+    hook = block.attn.qkv.register_forward_hook(
+        lambda *args: qkv_calls.append(None)
+    )
+    try:
+        with torch.no_grad():
+            expected = block(tokens, None)
+            qkv_calls.clear()
+            single_chunk = tokens.clone()
+            run_global_block_chunked(block, single_chunk, tokens.shape[1])
+            assert len(qkv_calls) == 1
+            chunked = tokens.clone()
+            run_global_block_chunked(block, chunked, _TOKENS_PER_FRAME)
+    finally:
+        hook.remove()
+
+    _assert_same(single_chunk, expected, bitwise=False)
+    _assert_same(chunked, expected, bitwise=False)
+
+
+def test_forward_retains_dense_layers_only_for_selectable_passes() -> None:
+    loopmap = _small_loopmap()
+    images = _images()
+    loopmap.memory_efficient_inference = _schedule(2)
+    refine_latent_once = loopmap.refine_latent_once
+    requested = []
+
+    def recording_refine(images, replay_inputs, latent_state, retained="dense"):
+        requested.append(retained)
+        return refine_latent_once(images, replay_inputs, latent_state, retained)
+
+    with pytest.MonkeyPatch.context() as patch, torch.no_grad():
+        patch.setattr(loopmap, "refine_latent_once", recording_refine)
+        loopmap(
+            images,
+            AdaptiveStoppingConfig(cutoff=0.0, max_steps=4),
+            decode_steps=[2],
+        )
+        assert requested == ["none", "dense", "none", "dense"]
+
+        requested.clear()
+        adaptive = AdaptiveStoppingConfig(cutoff=1e9, patience=2, max_steps=4)
+        actual = vars(loopmap(images, adaptive))
+        assert requested == ["none", "none", "dense"]
+
+    loopmap.memory_efficient_inference = None
+    with torch.no_grad():
+        expected = vars(loopmap(images, adaptive))
+    assert expected["stop_steps"] == [3, 3]
+    _assert_same(actual, expected, bitwise=False)
 
 
 def test_invalid_options_are_refused() -> None:

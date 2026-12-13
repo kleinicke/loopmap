@@ -42,6 +42,7 @@ from loopmap.models import LoopMap
 from loopmap.models.adaptive_stopping import (
     AdaptiveStopping,
     AdaptiveStoppingConfig,
+    pass_may_be_decoded,
     positive_int,
     validated_decode_steps,
 )
@@ -604,7 +605,12 @@ class LoopMapper:
         for step in range(first_step, max_steps + 1):
             outputs, patch_token_start, state.latent_state = (
                 self.model.refine_latent_once(
-                    state.images, state.replay_inputs, state.latent_state
+                    state.images,
+                    state.replay_inputs,
+                    state.latent_state,
+                    "dense"
+                    if pass_may_be_decoded(config, step, decode)
+                    else "none",
                 )
             )
             state.steps_done = step

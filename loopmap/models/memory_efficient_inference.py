@@ -220,7 +220,16 @@ def run_global_block_chunked(
     (``tokens_per_frame`` each): pass 1 writes this rank's keys and values into
     its positions of the full sequence's key/value tensors and exchanges the
     rest across ranks, so pass 2 attends this rank's queries over all tokens.
+
+    Without ``sequence_parallel``, a sequence of at most ``chunk_tokens``
+    tokens runs through the block's own forward instead: one chunk would
+    project its queries twice and copy every key and value into separate
+    buffers for the same arithmetic.
     """
+
+    if sequence_parallel is None and tokens.shape[1] <= chunk_tokens:
+        tokens.copy_(block(tokens, None))
+        return
 
     attention = block.attn
     batch_size, num_tokens, embed_dim = tokens.shape
