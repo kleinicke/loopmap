@@ -7,6 +7,9 @@
 """Checkpoint loading and the high-level inference API.
 
 Summary of tests in this file:
+- test_precast_is_cuda_only: CPU loading rejects the CUDA-only option.
+- test_precast_matches_autocast: projection packing preserves the trained
+  fusion, normalization and heads and matches CUDA inference.
 - test_loopmap_checkpoint_loads_strictly: a state dict saved as one .safetensors
   file loads strictly (architecture from the `LoopMap` arguments, the default
   model needing none).
@@ -348,3 +351,55 @@ def test_from_pretrained_local_and_hub(
         ("facebook/loopmap", "config.json"),
         ("facebook/loopmap", "model.safetensors"),
     ]
+
+
+def test_precast_is_cuda_only(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="requires a CUDA"):
+        LoopMap.from_pretrained(tmp_path / "missing", precast_bf16=True)
+    with pytest.raises(ValueError, match="requires a CUDA"):
+        LoopMapper.from_checkpoint(
+            tmp_path / "model.safetensors", device="cpu", precast_bf16=True
+        )
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(),
+    reason="CUDA BF16 required",
+)
+@torch.inference_mode()
+def test_precast_matches_autocast(tiny_model, tmp_path: Path) -> None:
+    checkpoint = tmp_path / "model.safetensors"
+    save_file(
+        {k: v.contiguous() for k, v in tiny_model.state_dict().items()},
+        str(checkpoint),
+    )
+    packed = LoopMapper.from_pretrained(
+        checkpoint,
+        model_config=TINY_MODEL_CONFIG,
+        device="cuda:0",
+        precast_bf16=True,
+    ).model
+    assert packed.token_fusion.weight.dtype == torch.float32
+    for head in (packed.camera_head, packed.dense_head):
+        assert all(p.dtype == torch.float32 for p in head.parameters())
+    assert packed.aggregator.frame_blocks[0].norm1.weight.dtype == torch.float32
+    assert (
+        packed.aggregator.frame_blocks[0].attn.qkv.weight.dtype
+        == torch.bfloat16
+    )
+    for layer in packed.modules():
+        if getattr(layer, "bias_mask", None) is not None:
+            assert layer.bias.dtype == layer.bias_mask.dtype == torch.float32
+    assert any(
+        isinstance(m, torch.nn.Conv2d) and m.weight.dtype == torch.bfloat16
+        for m in packed.image_encoder.modules()
+    )
+    assert not any(p.requires_grad for p in packed.parameters())
+    images = torch.rand(1, 3, 3, 32, 48, device="cuda")
+    rule = AdaptiveStoppingConfig(max_steps=3, cutoff=0.0)
+    expected = tiny_model.cuda()(images, rule)
+    actual = packed(images, rule)
+    assert actual.stop_steps == expected.stop_steps
+    for name in ("pose_enc", "depth", "signals"):
+        assert torch.equal(getattr(actual, name), getattr(expected, name))

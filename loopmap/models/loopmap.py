@@ -148,6 +148,13 @@ def resolve_pretrained_checkpoint(
     return Path(weights_file), config
 
 
+def _check_precast_device(
+    device: str | torch.device, precast_bf16: bool
+) -> None:
+    if precast_bf16 and torch.device(device).type != "cuda":
+        raise ValueError("precast_bf16 requires a CUDA device.")
+
+
 @dataclass
 class LoopMapOutput:
     """One adaptive refinement loop over a batch (``LoopMap.forward``).
@@ -262,6 +269,22 @@ class LoopMap(nn.Module):
         nn.init.normal_(self.camera_token, std=1e-3)
         nn.init.normal_(self.register_token, std=1e-3)
 
+    def _precast_bf16_projections(self) -> None:
+        """Store only parameters read under CUDA BF16 autocast in BF16."""
+        self.requires_grad_(False)
+        for network in (self.image_encoder, self.aggregator):
+            for layer in network.modules():
+                if not isinstance(layer, (nn.Linear, nn.Conv2d)):
+                    continue
+                if getattr(layer, "bias_mask", None) is None:
+                    layer.to(dtype=torch.bfloat16)
+                else:
+                    # LinearKMaskedBias multiplies the bias and mask in FP32
+                    # before autocast converts the result for F.linear.
+                    layer.weight = nn.Parameter(
+                        layer.weight.bfloat16(), requires_grad=False
+                    )
+
     @classmethod
     def from_checkpoint(
         cls,
@@ -269,6 +292,7 @@ class LoopMap(nn.Module):
         *,
         model_config: Mapping[str, Any] | None = None,
         device: str | torch.device = "cpu",
+        precast_bf16: bool = False,
     ) -> "LoopMap":
         """Load a LoopMap checkpoint (eval mode on ``device``).
 
@@ -276,7 +300,12 @@ class LoopMap(nn.Module):
         dict and nothing else; it loads strictly into the default architecture.
         ``model_config`` (``LoopMap`` arguments) is only needed for a
         non-default architecture, e.g. small test models.
+
+        Set ``precast_bf16=True`` for a CUDA-only inference model. This
+        converts encoder and aggregator projection weights before transfer.
+        Reload the checkpoint for CPU use, training or full-precision weights.
         """
+        _check_precast_device(device, precast_bf16)
         checkpoint_path = Path(checkpoint_path).expanduser()
         try:
             state_dict = load_file(str(checkpoint_path), device="cpu")
@@ -299,6 +328,8 @@ class LoopMap(nn.Module):
                 f"invalid LoopMap model_config: {error}"
             ) from error
         model.load_state_dict(state_dict, strict=True)
+        if precast_bf16:
+            model._precast_bf16_projections()
         return model.to(device).eval()
 
     @classmethod
@@ -313,8 +344,12 @@ class LoopMap(nn.Module):
         local_files_only: bool = False,
         model_config: Mapping[str, Any] | None = None,
         device: str | torch.device = "cpu",
+        precast_bf16: bool = False,
     ) -> "LoopMap":
-        """Load a LoopMap checkpoint from Hugging Face Hub or a local path."""
+        """Load from the Hub or a local path, optionally precasting as in
+        ``from_checkpoint`` for CUDA inference.
+        """
+        _check_precast_device(device, precast_bf16)
         checkpoint_path, resolved_config = resolve_pretrained_checkpoint(
             pretrained_model_name_or_path,
             filename=filename,
@@ -332,6 +367,7 @@ class LoopMap(nn.Module):
             checkpoint_path,
             model_config=merged_config or None,
             device=device,
+            precast_bf16=precast_bf16,
         )
 
     def forward(

@@ -92,6 +92,23 @@ For offline or CLI use, download the repository (`hf download facebook/loopmap -
 model = LoopMap.from_checkpoint("./loopmap_ckpt/model.safetensors", device="cuda")
 ```
 
+For CUDA inference, set `precast_bf16=True` to store the image encoder and
+aggregator projections in BF16 before transferring them to the GPU. This
+reduces the memory occupied by weights even for short sequences. It works
+independently of chunking and CPU offload.
+
+```python
+model = LoopMap.from_pretrained(
+    "facebook/loopmap", device="cuda", precast_bf16=True
+)
+```
+
+Both `LoopMap` and `LoopMapper` accept this option in `from_pretrained` and
+`from_checkpoint`. The default is `False`. The option freezes the model and
+keeps normalization, masked bias arithmetic, token fusion and output heads
+in FP32. The original checkpoint is unchanged. Reload without the option
+for CPU use, training or full-precision weights.
+
 ---
 
 ## Quick Start

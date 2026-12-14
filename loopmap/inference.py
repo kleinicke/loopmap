@@ -380,9 +380,15 @@ class LoopMapper:
         *,
         device: str | torch.device = "cuda",
         model_config: Mapping[str, Any] | None = None,
+        precast_bf16: bool = False,
     ) -> LoopMapper:
         return cls(
-            LoopMap.from_checkpoint(checkpoint, model_config=model_config),
+            LoopMap.from_checkpoint(
+                checkpoint,
+                model_config=model_config,
+                device=device,
+                precast_bf16=precast_bf16,
+            ),
             device,
         )
 
@@ -398,6 +404,7 @@ class LoopMapper:
         token: str | bool | None = None,
         local_files_only: bool = False,
         model_config: Mapping[str, Any] | None = None,
+        precast_bf16: bool = False,
     ) -> LoopMapper:
         """Load a LoopMapper from Hugging Face Hub or a local path."""
         return cls(
@@ -409,6 +416,8 @@ class LoopMapper:
                 token=token,
                 local_files_only=local_files_only,
                 model_config=model_config,
+                device=device,
+                precast_bf16=precast_bf16,
             ),
             device,
         )
